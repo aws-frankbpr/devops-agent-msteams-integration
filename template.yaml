@@ -1,0 +1,243 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: AWS DevOps Agent → Microsoft Teams Integration (Event-Driven)
+
+Parameters:
+  AgentSpaceId:
+    Type: String
+    Description: DevOps Agent Space ID to monitor
+  TeamsWebhookUrl:
+    Type: String
+    NoEcho: true
+    Description: Power Automate workflow URL for posting to Microsoft Teams
+
+Resources:
+
+  WebhookParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /devops-agent-teams/webhook-url
+      Type: String
+      Value: !Ref TeamsWebhookUrl
+
+  NotifierRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: devops-agent-teams-notifier-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DevOpsAgentRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - aidevops:GetBacklogTask
+                  - aidevops:ListExecutions
+                  - aidevops:ListJournalRecords
+                Resource: !Sub "arn:aws:aidevops:${AWS::Region}:${AWS::AccountId}:agentspace/${AgentSpaceId}"
+        - PolicyName: SSMRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/devops-agent-teams/webhook-url"
+
+  NotifierFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: devops-agent-teams-notifier
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt NotifierRole.Arn
+      Environment:
+        Variables:
+          AGENT_SPACE_ID: !Ref AgentSpaceId
+          WEBHOOK_PARAM_NAME: /devops-agent-teams/webhook-url
+      Code:
+        ZipFile: |
+          import json, os, logging
+          import boto3
+          from urllib.request import urlopen, Request
+          from botocore.session import Session
+          from botocore.auth import SigV4Auth
+          from botocore.awsrequest import AWSRequest
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          SPACE = os.environ["AGENT_SPACE_ID"]
+          REGION = os.environ.get("AWS_REGION", "us-east-1")
+          ENDPOINT = f"https://dp.aidevops.{REGION}.api.aws"
+
+          botocore_session = Session()
+          creds = botocore_session.get_credentials()
+
+          _webhook_url = None
+          def get_webhook_url():
+              global _webhook_url
+              if not _webhook_url:
+                  ssm = boto3.client("ssm")
+                  _webhook_url = ssm.get_parameter(Name=os.environ["WEBHOOK_PARAM_NAME"])["Parameter"]["Value"]
+              return _webhook_url
+
+          def signed_request(method, path, body_dict=None):
+              url = f"{ENDPOINT}{path}"
+              body = json.dumps(body_dict or {})
+              req = AWSRequest(method=method, url=url, data=body, headers={"Content-Type": "application/json"})
+              SigV4Auth(creds, "aidevops", REGION).add_auth(req)
+              http_req = Request(url, data=body.encode(), headers=dict(req.headers), method=method)
+              with urlopen(http_req, timeout=15) as resp:
+                  return json.loads(resp.read())
+
+          def safe_request(method, path, body_dict=None):
+              try:
+                  return signed_request(method, path, body_dict)
+              except Exception as e:
+                  logger.warning(f"API failed {method} {path}: {e}")
+                  return None
+
+          def get_task(task_id):
+              return safe_request("GET", f"/backlog/agent-space/{SPACE}/tasks/{task_id}")
+
+          def get_findings(task_id, execution_id):
+              fdata = safe_request("POST", f"/journal/agent-space/{SPACE}/journalRecords",
+                  {"executionId": execution_id, "recordType": "finding"})
+              findings = (fdata or {}).get("records", [])
+              if not findings:
+                  return []
+              result = []
+              for f in findings:
+                  try:
+                      p = json.loads(f.get("content", "{}"))
+                      result.append({
+                          "title": p.get("title", ""),
+                          "description": p.get("description", ""),
+                          "finding_type": p.get("finding_type", ""),
+                      })
+                  except Exception:
+                      pass
+              return result
+
+          def build_card(detail_type, task_info, findings):
+              t = task_info.get("task", task_info) if task_info else {}
+              status = t.get("status", "UNKNOWN")
+              emoji = {"PENDING_START": "🆕", "IN_PROGRESS": "🔄", "COMPLETED": "✅", "FAILED": "❌"}.get(status, "🔔")
+
+              body = [
+                  {"type": "TextBlock", "text": f"{emoji} DevOps Agent — {detail_type}", "weight": "Bolder", "size": "Medium", "wrap": True},
+                  {"type": "TextBlock", "text": t.get("title", "Investigation"), "weight": "Bolder", "size": "Large", "wrap": True},
+                  {"type": "FactSet", "facts": [
+                      {"title": "Task ID", "value": t.get("taskId", "")},
+                      {"title": "Type", "value": t.get("taskType", "")},
+                      {"title": "Status", "value": status},
+                      {"title": "Priority", "value": t.get("priority", "")},
+                      {"title": "Created", "value": t.get("createdAt", "")},
+                  ]},
+              ]
+
+              if status in ("COMPLETED", "FAILED") and findings:
+                  body.append({"type": "TextBlock", "text": "📋 Root Cause Analysis", "weight": "Bolder", "size": "Medium", "wrap": True, "separator": True})
+                  for i, f in enumerate(findings, 1):
+                      ftype = f.get("finding_type", "")
+                      icon = "🔴" if ftype == "cause" else "🔍"
+                      label = "Root Cause" if ftype == "cause" else "Finding"
+                      body.append({
+                          "type": "Container",
+                          "style": "emphasis",
+                          "items": [
+                              {"type": "TextBlock", "text": f"{icon} {label} #{i}: {f['title']}", "weight": "Bolder", "wrap": True},
+                              {"type": "TextBlock", "text": f["description"][:600], "wrap": True, "size": "Small"},
+                          ],
+                          "separator": True
+                      })
+
+              return {
+                  "type": "message",
+                  "attachments": [{
+                      "contentType": "application/vnd.microsoft.card.adaptive",
+                      "content": {
+                          "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                          "type": "AdaptiveCard", "version": "1.4",
+                          "body": body
+                      }
+                  }]
+              }
+
+          def post_to_teams(card):
+              body = json.dumps(card).encode()
+              req = Request(get_webhook_url(), data=body, headers={"Content-Type": "application/json"}, method="POST")
+              with urlopen(req, timeout=15) as resp:
+                  logger.info(f"Teams response: {resp.status}")
+
+          def handler(event, context):
+              logger.info(json.dumps(event))
+              detail_type = event.get("detail-type", "")
+              detail = event.get("detail", {})
+              metadata = detail.get("metadata", {})
+              data = detail.get("data", {})
+
+              task_id = metadata.get("task_id")
+              exec_id = metadata.get("execution_id")
+              status = data.get("status", "")
+
+              if not task_id:
+                  logger.warning("No task_id in event")
+                  return {"status": "skipped"}
+
+              logger.info(f"{detail_type}: task={task_id} status={status}")
+
+              # Get task details
+              task = get_task(task_id) or {"task": {"taskId": task_id, "taskType": data.get("task_type", ""), "status": status, "priority": data.get("priority", ""), "createdAt": data.get("created_at", "")}}
+
+              # Get findings only when completed
+              findings = []
+              if status in ("COMPLETED", "FAILED") and exec_id:
+                  findings = get_findings(task_id, exec_id)
+
+              card = build_card(detail_type, task, findings)
+              post_to_teams(card)
+              logger.info(f"Notification sent: {detail_type} for {task_id}")
+              return {"status": "sent", "taskId": task_id, "detail_type": detail_type}
+
+  # --- EventBridge Rule: ALL investigation lifecycle events ---
+  InvestigationLifecycleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: devops-agent-teams-lifecycle
+      Description: Captures all DevOps Agent investigation lifecycle events
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.aidevops
+        detail-type:
+          - Investigation Created
+          - Investigation In Progress
+          - Investigation Completed
+      Targets:
+        - Id: NotifierLambda
+          Arn: !GetAtt NotifierFunction.Arn
+
+  LifecyclePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotifierFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt InvestigationLifecycleRule.Arn
+
+Outputs:
+  NotifierFunctionArn:
+    Value: !GetAtt NotifierFunction.Arn
+  EventRuleArn:
+    Value: !GetAtt InvestigationLifecycleRule.Arn
