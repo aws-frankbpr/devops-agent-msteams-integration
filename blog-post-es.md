@@ -226,7 +226,7 @@ AWS DevOps Agent emite eventos nativos de Amazon EventBridge para las transicion
 
 Este patrón se extiende a otros casos de uso: enrutar investigaciones de alta prioridad a un canal de escalamiento dedicado, crear tickets en Jira cuando las investigaciones se completen, disparar workflows de remediación automatizada basados en tipos específicos de findings, o agregar métricas de investigación en un dashboard.
 
-El template completo de CloudFormation está disponible en el [repositorio de GitHub](https://github.com/aws-frankbpr/devops-agent-msteams-integration-teams). Para comenzar con AWS DevOps Agent, visita la [guía de usuario](https://docs.aws.amazon.com/devopsagent/latest/userguide/) o accede directamente a la [consola de AWS DevOps Agent](https://us-east-1.console.aws.amazon.com/aidevops/home).
+El template completo de CloudFormation está disponible en el [repositorio de GitHub](https://github.com/aws-frankbpr/devops-agent-msteams-integration). Para comenzar con AWS DevOps Agent, visita la [guía de usuario](https://docs.aws.amazon.com/devopsagent/latest/userguide/) o accede directamente a la [consola de AWS DevOps Agent](https://us-east-1.console.aws.amazon.com/aidevops/home).
 
 — Frank
 

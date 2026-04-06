@@ -226,7 +226,7 @@ AWS DevOps Agent emits native Amazon EventBridge events for investigation lifecy
 
 This pattern extends to other use cases: routing high-priority investigations to a dedicated escalation channel, creating Jira tickets when investigations complete, triggering automated remediation workflows based on specific finding types, or aggregating investigation metrics in a dashboard.
 
-The complete CloudFormation template is available in the [GitHub repository](https://github.com/aws-frankbpr/devops-agent-msteams-integration-teams). To get started with AWS DevOps Agent, visit the [user guide](https://docs.aws.amazon.com/devopsagent/latest/userguide/) or access the [AWS DevOps Agent console](https://us-east-1.console.aws.amazon.com/aidevops/home) directly.
+The complete CloudFormation template is available in the [GitHub repository](https://github.com/aws-frankbpr/devops-agent-msteams-integration). To get started with AWS DevOps Agent, visit the [user guide](https://docs.aws.amazon.com/devopsagent/latest/userguide/) or access the [AWS DevOps Agent console](https://us-east-1.console.aws.amazon.com/aidevops/home) directly.
 
 — Frank
 
